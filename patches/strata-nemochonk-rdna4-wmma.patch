@@ -1,0 +1,73 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
+index 2390b44..b8c4ac9 100644
+--- a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
++++ b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
+@@ -669,6 +669,10 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
+     *reinterpret_cast<uint4*>(out + (size_t)th * 256 + lane * 8) = *reinterpret_cast<const uint4*>(ob);
+ }
+ 
++#if defined(STRATA_USE_HIP)
++#include "ncx_hip_dsa_wmma.cuh"
++#endif
++
+ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                                 const __nv_bfloat16* idx_k_cache, float* scores,
+                                                 int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
+@@ -681,8 +685,15 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
+         return true;
+     }
+ #else
+-    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
+-    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)sm_ver; (void)st;
++    (void)sm_ver;
++    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
++    if (dsa_wmma != 0 && hip_grouped_arch_gen() == 12 && T >= 32 && idx_dim == 128 && idx_heads <= 8) {
++        const int max_kv = pos_start + T;
++        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
++        dim3 grid((max_kv + 63) / 64, (T + 63) / 64);
++        k_dsa_indexer_scores_gfx12<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
++        return true;
++    }
+ #endif
+     return false;
+ }
+@@ -707,6 +718,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
+     }
+ #else
+     (void)sm_ver;
++    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
++    if (dsa_wmma != 0 && hip_grouped_arch_gen() == 12) {
++        if (sparse_idx != nullptr) {
++            k_mqa_prefill_tc_w4_gfx12<true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
++            return true;
++        } else {
++            k_mqa_prefill_tc_w4_gfx12<false><<<T, 128, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start, n_heads, T);
++            return true;
++        }
++    }
+ #endif
+     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
+     return true;
+diff --git a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
+index 3873d68..d207544 100644
+--- a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
++++ b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
+@@ -1019,6 +1019,7 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
+ 
+ #if defined(STRATA_USE_HIP)
+ #include "ncx_hip_gdp_scan.cuh"
++#include "ncx_hip_gdp_wmma.cuh"
+ #endif
+ 
+ static __nv_bfloat16* g_gdp_halo[16] = {};
+@@ -1103,7 +1104,9 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
+     } else
+ #else
+     (void)wy_ws; (void)wy_ws_bytes;
+-    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
++    if (scan_mode == 0 && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
++        // RDNA4 (gfx1200/1201): ネイティブ BF16 WMMA Chunk-16 WY スキャン完了
++    } else if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
+         k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+     } else
+ #endif

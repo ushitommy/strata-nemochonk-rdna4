@@ -1,0 +1,39 @@
+{
+  "exe": "/models/strata-0.1.94-bench/nemochonk/strata-nemochonk-gfx1200-opt",
+  "args": [
+    "--model",
+    "/models/strata-0.1.94-bench/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+    "--ctx",
+    "131072",
+    "--vision",
+    "/models/strata-0.1.94-bench/models/nemochonk/NemoChonk-Nano-95B-A7B-Vision.strata",
+    "--vision-mode",
+    "cpu",
+    "--dmtp5",
+    "/models/strata-0.1.94-bench/models/nemochonk/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+    "--conversation-cache-mib",
+    "8192"
+  ],
+  "cwd": "/models/strata-0.1.94-bench/state",
+  "tokenizer": "/models/strata-0.1.94-bench/models/nemochonk/tokenizer-serve",
+  "model_name": "nemochonk-gsq-rco-iq2_s",
+  "arch": "nemochonk",
+  "family": "nemochonk",
+  "backend": "hip",
+  "log": "/models/strata-0.1.94-bench/state/nemochonk-iq2s.log",
+  "lib_dirs": [
+    "/models/xestrata-amd-custom/rocm10.1/opt/rocm/core-10.1/lib",
+    "/models/strata-0.1.94-bench/nemochonk"
+  ],
+  "host": "0.0.0.0",
+  "port": 8095,
+  "open_browser": false,
+  "drafting": "off",
+  "reasoning_effort": "low",
+  "reasoning_budget_tokens": 1500,
+  "nemochonk_dmtp5": "/models/strata-0.1.94-bench/models/nemochonk/NemoChonk-Nano-95B-A7B-DMTP5.strata",
+  "nemochonk_vision": "/models/strata-0.1.94-bench/models/nemochonk/NemoChonk-Nano-95B-A7B-Vision.strata",
+  "nemochonk_vision_device": "cpu",
+  "nemochonk_vision_ram_gib": 1.62,
+  "api_key": "REPLACE_WITH_YOUR_API_KEY"
+}
