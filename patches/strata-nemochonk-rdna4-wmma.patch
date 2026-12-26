@@ -1,8 +1,8 @@
 diff --git a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
-index 2390b44..8a5bbb8 100644
+index bf6a9f6a2..909f781b2 100644
 --- a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
-@@ -669,6 +669,10 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
+@@ -1033,6 +1033,10 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
      *reinterpret_cast<uint4*>(out + (size_t)th * 256 + lane * 8) = *reinterpret_cast<const uint4*>(ob);
  }
  
@@ -13,15 +13,12 @@ index 2390b44..8a5bbb8 100644
  static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                                  const __nv_bfloat16* idx_k_cache, float* scores,
                                                  int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
-@@ -681,8 +685,21 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
-         return true;
+@@ -1046,6 +1050,20 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
      }
  #else
--    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
--    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)sm_ver; (void)st;
-+    (void)sm_ver;
+     (void)sm_ver;
 +    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
-+    if (dsa_wmma != 0 && hip_grouped_arch_gen() == 12 && idx_dim == 128 && idx_heads <= 8) {
++    if (dsa_wmma != 0 && dsa_hip_arch_gen() == 12 && idx_dim == 128 && idx_heads <= 8) {
 +        const int max_kv = pos_start + T;
 +        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
 +        if (T >= 32) {
@@ -34,15 +31,15 @@ index 2390b44..8a5bbb8 100644
 +            return true;
 +        }
 +    }
- #endif
-     return false;
- }
-@@ -707,6 +724,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
+     if (dsa_hip_arch_gen() >= 11 && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+         const int max_kv = pos_start + T;
+         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+@@ -1077,6 +1095,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
      }
  #else
      (void)sm_ver;
 +    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
-+    if (dsa_wmma != 0 && hip_grouped_arch_gen() == 12) {
++    if (dsa_wmma != 0 && dsa_hip_arch_gen() == 12) {
 +        if (sparse_idx != nullptr) {
 +            k_mqa_prefill_tc_w4_gfx12<true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
 +            return true;
@@ -51,11 +48,11 @@ index 2390b44..8a5bbb8 100644
 +            return true;
 +        }
 +    }
- #endif
-     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
-     return true;
+     static const bool mqa_wmma = !std::getenv("NCX_MQA_WMMA") || std::atoi(std::getenv("NCX_MQA_WMMA")) != 0;
+     if (mqa_wmma && dsa_hip_arch_gen() >= 11) {
+         if (sparse_idx != nullptr) {
 diff --git a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
-index 3873d68..d207544 100644
+index c57e32da5..d7f8f6ff8 100644
 --- a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
 @@ -1019,6 +1019,7 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
@@ -66,22 +63,22 @@ index 3873d68..d207544 100644
  #endif
  
  static __nv_bfloat16* g_gdp_halo[16] = {};
-@@ -1103,7 +1104,9 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
-     } else
+@@ -1105,7 +1106,9 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
  #else
      (void)wy_ws; (void)wy_ws_bytes;
--    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
-+    if (scan_mode == 0 && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
-+        // RDNA4 (gfx1200/1201): ネイティブ BF16 WMMA Chunk-16 WY スキャン完了
-+    } else if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
+     static const bool scan_wave_off = scan_env && (scan_mode == 0 || scan_mode == 2);
+-    if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {  // RDNA2/3/3.5/4: register-resident chunk scan; NCX_GDP_SCAN=0|2 = k_gdp_scan_prompt
++    if (scan_mode == 0 && !scan_wave_off && launch_gdp_wy_gfx12(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound, st)) {
++        // RDNA4 (gfx1200/1201): ネイティブ BF16 WMMA Chunk-16 WY スキャン完了 (NCX_GDP_SCAN=3 で上流 wave 比較可)
++    } else if (!scan_wave_off && scan_mode != 1 && hip_grouped_arch_gen() >= 10) {  // RDNA2/3/3.5/4: register-resident chunk scan; NCX_GDP_SCAN=0|2 = k_gdp_scan_prompt
          k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
      } else
  #endif
 diff --git a/engine/src/nemochonk/ncx/ncx_hip_iq.cuh b/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
-index 64d92db..cc02ef1 100644
+index b6e455988..62c1f3e43 100644
 --- a/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
-@@ -1360,6 +1360,8 @@ inline void launch_w2_r2_one(const ExpDesc* tab, const int* order, const int* wl
+@@ -1839,6 +1839,8 @@ inline void launch_w2_r2_one(const ExpDesc* tab, const int* order, const int* wl
      k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, as, y);
  }
  
@@ -90,7 +87,7 @@ index 64d92db..cc02ef1 100644
  struct IqGrpBuf {
      int* order = nullptr;
      int* wl = nullptr;
-@@ -1403,12 +1405,18 @@ inline bool try_launch_expert_pairs_iq_hip(
+@@ -1882,12 +1884,18 @@ inline bool try_launch_expert_pairs_iq_hip(
                  int* b_e = gs.wl;
                  int* b_s = gs.wl + 3 * stride;
                  int* b_c = gs.wl + 6 * stride;

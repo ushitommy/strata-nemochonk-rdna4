@@ -9,13 +9,13 @@ DEV_INC = Path("/models/strata-ncx-opt/rocm-dev/usr/include")
 CLANGXX = str(ROCM / "lib/llvm/bin/amdclang++")
 CLANG = str(ROCM / "lib/llvm/bin/amdclang")
 
-REPO = Path("/models/strata-ncx-opt/src/Strata")
+REPO = Path("/models/strata-ncx-0196-opt/src/Strata")
 ENG = REPO / "engine"
 NC = ENG / "src/nemochonk"
 NCX = NC / "ncx"
 HC = ENG / "include/strata/hip_compat"
 ZSTD = ENG / "third_party/zstd-dec"
-BUILD = Path("/models/strata-ncx-opt/build")
+BUILD = Path("/models/strata-ncx-0196-opt/build")
 OBJ = BUILD / "obj"
 OBJ.mkdir(parents=True, exist_ok=True)
 OUT = BUILD / "strata-nemochonk"
@@ -25,7 +25,7 @@ COMMON_DEFS = [
     "-D__HIP_PLATFORM_AMD__=1",
     "-DSTRATA_WMMA_GFX11=1",
     "-DNOMINMAX",
-    "-DNCX_VERSION=\"0.1.94-gfx1200-opt\"",
+    "-DNCX_VERSION=\"0.1.96-gfx1200-opt\"",
     "-DNCX_CPUX_HAVE_X86=1",
     "-DNC_HAVE_AVX2_TU=1",
     "-DSTRATA_SK_X86_TIERS=1",
@@ -113,7 +113,7 @@ def compile_one(item):
     return out_o, True
 
 t_all = time.monotonic()
-with ThreadPoolExecutor(max_workers=8) as ex:
+with ThreadPoolExecutor(max_workers=4) as ex:
     results = list(ex.map(compile_one, jobs))
 
 # Mirror CMakeLists.txt: archive nemochonk_core, ncx_zstd, ncx_cpuexp as static libs so unreferenced TUs (nc_engine.cu) do not collide!

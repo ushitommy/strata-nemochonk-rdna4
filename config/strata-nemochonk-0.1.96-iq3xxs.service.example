@@ -1,0 +1,27 @@
+[Unit]
+Description=Strata 0.1.96 Mistral 5 NemoChonk-Nano-95B-A7B GSQ-RCO-IQ3_XXS (RDNA4 gfx1200 WMMA + DMTP5 Sampled + Serve Super-Batch + Vision CPU + ConvCache 12GiB)
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=/models/strata-0.1.94-bench/state
+Environment=PYTHONPATH=/models/strata-0.1.94-bench/control
+Environment=XDG_CONFIG_HOME=/models/strata-0.1.94-bench/config
+Environment=XDG_STATE_HOME=/models/strata-0.1.94-bench/state
+Environment=XDG_DATA_HOME=/models/strata-0.1.94-bench/models
+Environment=XDG_CACHE_HOME=/models/strata-0.1.94-bench/cache
+Environment=STRATA_DATA_DIR=/models/strata-0.1.94-bench/models
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=NCX_SPEC_SAMPLED=1
+Environment=NCX_SERVE_SUPER=1
+ExecStart=/models/strata-0.1.94-bench/control/python/bin/python3 /models/strata-0.1.94-bench/control/serve/server.py --engine strata --host 0.0.0.0 --port 8095 --config /models/strata-0.1.94-bench/config/nemochonk-0.1.96-iq3xxs.json
+TimeoutStartSec=300
+TimeoutStopSec=70
+KillMode=mixed
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

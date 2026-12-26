@@ -18,7 +18,7 @@ __device__ __forceinline__ dsa_bf16x8_t dsa_ld_bf16x8(const __nv_bfloat16* p) {
     return __builtin_bit_cast(dsa_bf16x8_t, w);
 }
 
-__device__ __forceinline__ dsa_f32x8_t dsa_wmma_bf16(dsa_bf16x8_t a, dsa_bf16x8_t b, dsa_f32x8_t c) {
+__device__ __forceinline__ dsa_f32x8_t dsa_gfx12_wmma_bf16(dsa_bf16x8_t a, dsa_bf16x8_t b, dsa_f32x8_t c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
 #endif
@@ -103,10 +103,10 @@ __global__ void __launch_bounds__(128, 2) k_dsa_indexer_scores_gfx12(
             const dsa_bf16x8_t b2 = dsa_ld_bf16x8(&sK[32 + l_row][k0 + l_hk]);
             const dsa_bf16x8_t b3 = dsa_ld_bf16x8(&sK[48 + l_row][k0 + l_hk]);
             __builtin_amdgcn_s_setprio(1);
-            dot[0] = dsa_wmma_bf16(a, b0, dot[0]);
-            dot[1] = dsa_wmma_bf16(a, b1, dot[1]);
-            dot[2] = dsa_wmma_bf16(a, b2, dot[2]);
-            dot[3] = dsa_wmma_bf16(a, b3, dot[3]);
+            dot[0] = dsa_gfx12_wmma_bf16(a, b0, dot[0]);
+            dot[1] = dsa_gfx12_wmma_bf16(a, b1, dot[1]);
+            dot[2] = dsa_gfx12_wmma_bf16(a, b2, dot[2]);
+            dot[3] = dsa_gfx12_wmma_bf16(a, b3, dot[3]);
             __builtin_amdgcn_s_setprio(0);
         }
 
@@ -188,8 +188,8 @@ __global__ void __launch_bounds__(128, 4) k_dsa_indexer_scores_smallt_gfx12(
         const dsa_bf16x8_t b0 = k_ptr0 ? dsa_ld_bf16x8(k_ptr0 + k0) : zero_bf;
         const dsa_bf16x8_t b1 = k_ptr1 ? dsa_ld_bf16x8(k_ptr1 + k0) : zero_bf;
         __builtin_amdgcn_s_setprio(1);
-        dot0 = dsa_wmma_bf16(a, b0, dot0);
-        dot1 = dsa_wmma_bf16(a, b1, dot1);
+        dot0 = dsa_gfx12_wmma_bf16(a, b0, dot0);
+        dot1 = dsa_gfx12_wmma_bf16(a, b1, dot1);
         __builtin_amdgcn_s_setprio(0);
     }
 
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(128, 3) k_mqa_prefill_tc_w4_gfx12(
         #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
             const dsa_bf16x8_t kb = dsa_ld_bf16x8(&kv_sh.sm_k[l_row][d_base + ks * 16 + l_hk]);
-            zp = dsa_wmma_bf16(qreg[ks], kb, zp);
+            zp = dsa_gfx12_wmma_bf16(qreg[ks], kb, zp);
         }
         #pragma unroll
         for (int i = 0; i < 8; ++i) sm_qk[wid][hi * 8 + i][l_row] = zp[i];
@@ -390,8 +390,8 @@ __global__ void __launch_bounds__(128, 3) k_mqa_prefill_tc_w4_gfx12(
             const int dj_pad = dj + (dj >> 4);
             const dsa_bf16x8_t vb = dsa_ld_bf16x8(&kv_sh.sm_vt[dj_pad + l_row][l_hk]);
             __builtin_amdgcn_s_setprio(1);
-            acc[j] = dsa_wmma_bf16(p_hi, vb, acc[j]);
-            acc[j] = dsa_wmma_bf16(p_lo, vb, acc[j]);
+            acc[j] = dsa_gfx12_wmma_bf16(p_hi, vb, acc[j]);
+            acc[j] = dsa_gfx12_wmma_bf16(p_lo, vb, acc[j]);
             __builtin_amdgcn_s_setprio(0);
         }
         __syncthreads();
