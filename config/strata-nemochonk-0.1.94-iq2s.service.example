@@ -13,7 +13,7 @@ Environment=XDG_DATA_HOME=/models/strata-0.1.94-bench/models
 Environment=XDG_CACHE_HOME=/models/strata-0.1.94-bench/cache
 Environment=STRATA_DATA_DIR=/models/strata-0.1.94-bench/models
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/models/strata-0.1.94-bench/control/python/bin/python3 /models/strata-0.1.94-bench/control/serve/server.py --engine strata --host 192.168.1.111 --port 8095 --config /models/strata-0.1.94-bench/config/nemochonk-0.1.94-iq2s.json
+ExecStart=/models/strata-0.1.94-bench/control/python/bin/python3 /models/strata-0.1.94-bench/control/serve/server.py --engine strata --host 0.0.0.0 --port 8095 --config /models/strata-0.1.94-bench/config/nemochonk-0.1.94-iq2s.json
 TimeoutStartSec=300
 TimeoutStopSec=70
 KillMode=mixed

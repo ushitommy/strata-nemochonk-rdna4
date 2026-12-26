@@ -78,15 +78,15 @@ for src in [
     jobs.append((src, [CLANGXX, *CXX_FLAGS, *COMMON_DEFS, *COMMON_INCS, "-c", str(src)]))
 
 jobs.append((ENG / "src/quant/sk_codecs_base.cpp", [CLANGXX, *CXX_FLAGS, "-ffp-contract=off", "-mno-avx", "-mno-avx2", "-mno-fma", "-mno-f16c", *COMMON_DEFS, *COMMON_INCS, "-c", str(ENG / "src/quant/sk_codecs_base.cpp")]))
-jobs.append((NC / "nc_cpu_mxfp4_avx2.cpp", [CLANGXX, *CXX_FLAGS, "-mavx2", "-mfma", "-mf16c", *COMMON_DEFS, *COMMON_INCS, "-c", str(NC / "nc_cpu_mxfp4_avx2.cpp")]))
-jobs.append((ENG / "src/quant/x86/sk_codecs_avx2.cpp", [CLANGXX, *CXX_FLAGS, "-mavx2", "-mfma", "-mf16c", "-ffp-contract=off", *COMMON_DEFS, *COMMON_INCS, "-c", str(ENG / "src/quant/x86/sk_codecs_avx2.cpp")]))
+jobs.append((NC / "nc_cpu_mxfp4_avx2.cpp", [CLANGXX, *CXX_FLAGS, "-mavx2", "-mfma", "-mf16c", "-mbmi", "-mbmi2", "-mlzcnt", "-mtune=znver3", *COMMON_DEFS, *COMMON_INCS, "-c", str(NC / "nc_cpu_mxfp4_avx2.cpp")]))
+jobs.append((ENG / "src/quant/x86/sk_codecs_avx2.cpp", [CLANGXX, *CXX_FLAGS, "-mavx2", "-mfma", "-mf16c", "-mbmi", "-mbmi2", "-mlzcnt", "-mtune=znver3", "-ffp-contract=off", *COMMON_DEFS, *COMMON_INCS, "-c", str(ENG / "src/quant/x86/sk_codecs_avx2.cpp")]))
 
 # ncx_cpuexp: pure C++ target without HIP headers
 for src, extra in [
     (NCX / "ncx_cpu_expert.cpp", []),
-    (NCX / "ncx_cpu_expert_avx2.cpp", ["-mavx2", "-mfma", "-mf16c"]),
-    (NCX / "ncx_cpu_expert_avx2q.cpp", ["-mavx2", "-mfma", "-mf16c"]),
-    (NCX / "ncx_cpu_expert_iq_avx2.cpp", ["-mavx2", "-mfma", "-mf16c"]),
+    (NCX / "ncx_cpu_expert_avx2.cpp", ["-mavx2", "-mfma", "-mf16c", "-mbmi", "-mbmi2", "-mlzcnt", "-mtune=znver3"]),
+    (NCX / "ncx_cpu_expert_avx2q.cpp", ["-mavx2", "-mfma", "-mf16c", "-mbmi", "-mbmi2", "-mlzcnt", "-mtune=znver3"]),
+    (NCX / "ncx_cpu_expert_iq_avx2.cpp", ["-mavx2", "-mfma", "-mf16c", "-mbmi", "-mbmi2", "-mlzcnt", "-mtune=znver3"]),
     (NCX / "ncx_cpu_expert_avx512.cpp", ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx2", "-mfma", "-mf16c", "-mbmi2"]),
     (NCX / "ncx_cpu_expert_iq_avx512.cpp", ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx2", "-mfma", "-mf16c", "-mbmi2"]),
     (NCX / "ncx_cpu_expert_avx512vnni.cpp", ["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mavx512vnni", "-mavx512vbmi", "-mavx2", "-mfma", "-mf16c", "-mbmi2"]),

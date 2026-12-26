@@ -1,11 +1,13 @@
 // ncx_hip_gdp_wmma.cuh - RDNA4 (gfx1200/gfx1201) ネイティブ Wave32 BF16 WMMA 版 Chunk-16 WY GDP プレフィルスキャン。
 // ncx_gdp_prefill.cuh (namespace ncx::gdppp, STRATA_USE_HIP) からインクルードされる。
 //
-// Stage 1 (k_gdp_wy_prep_c16_gfx12): 全チャンク (C=16, M=48) を並列処理。
-//   - 16x16x16 BF16 WMMA で Gram 行列 KQ[64,128] @ K^T[128,48] を 9 タイルのみで計算。
-//   - FP32 並列前進代入で U0[48,64], O0[16,64], W[48,128], Qeff[16,128] を生成。
-// Stage 2 (k_gdp_wy_scan_c16_gfx12): grid(H, 4), 128 スレッド (dv=16 行/ブロックで 16x16 WMMA を 100% 充填)。
-//   - 状態 S^T[128,16] を FP32 レジスタに保持し、チャンクあたりわずか 14 WMMA/warp で更新。
+// Phase 1 最適化版:
+// - Stage 1 (k_gdp_wy_prep_c16_gfx12<Full16>): スレッド固有 sW[48] を VGPR 化 (0 spill) + sQ_save 廃止により
+//   LDS を 42.9 KiB -> 31.5 KiB に縮小 (3 -> 4 blocks/WGP)、4並列アンロールで前進代入の依存鎖を短縮。
+// - Stage 2 (k_gdp_wy_scan_c16_gfx12): sU を ubuf union 内に統合して LDS を 23,552 B -> 21,760 B に縮小
+//   (16 WGP x 6 blocks = 全 96 ブロックを 1-Wave 完全同時常駐化!)、sKt[136][56] パディング + ds_store_b32 で
+//   16-way バンク競合を解消。
+// - Launcher: want_sub 既定 4 (3.54 MiB < 4 MiB L2 オンチップ受け渡し、NCX_WY_SUB で上書き可) + 初回一発確保で OOM スラッシング防止。
 #pragma once
 
 #if defined(__GFX12__)
@@ -32,6 +34,8 @@ constexpr size_t HIP_WY_GTOT_OFF  = HIP_WY_O0_OFF + 2048;    // [1] f32 (16 B pa
 constexpr size_t HIP_WY_CHUNK_BYTES = HIP_WY_GTOT_OFF + 16;  // 36880 B
 
 // Stage 1: 全チャンク並列 WY 準備 (C=16, M=48), grid(sub_chunks, H), 128 threads
+// LDS 合計: sG(12544) + sKQ(17408) + scalars(1536) = 31488 B (< 32 KiB -> 4 blocks/WGP)
+template <bool Full16>
 __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
     const __nv_bfloat16* __restrict__ fused,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
@@ -41,9 +45,9 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
     const int ch = blockIdx.x;
     const int h = blockIdx.y;
     const int t0 = t_base + ch * 16;
-    const int tc = min(16, T - t0);
-    if (tc <= 0) return;
-    const int mc = tc * 3;
+    const int tc = Full16 ? 16 : min(16, T - t0);
+    if (!Full16 && tc <= 0) return;
+    const int mc = Full16 ? 48 : (tc * 3);
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -60,11 +64,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
     float* ws_gtot         = reinterpret_cast<float*>(cws + HIP_WY_GTOT_OFF);
 
     __shared__ float sG[64][49];
-    __shared__ union {
-        __align__(16) __nv_bfloat16 sKQ[64][136];
-        float sW[48][129];
-    } sh;
-    __shared__ __align__(16) __nv_bfloat16 sQ_save[16][128];
+    __shared__ __align__(16) __nv_bfloat16 sKQ[64][136];
     __shared__ float s_beta[48];
     __shared__ float s_kinv[48];
     __shared__ float s_gp[16];
@@ -78,7 +78,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
     // 1a. チャンク内累積減衰率
     if (tid < 16) {
         float g_val = 1.0f;
-        if (tid < tc) {
+        if (Full16 || tid < tc) {
             const float d_in = bf2f_u(fused[(size_t)(t0 + tid) * FUSED_STRIDE + D_OFF + h]) + bias_h;
             g_val = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
         }
@@ -97,14 +97,14 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
     if (tid < 16) {
         const float gp_t = s_ge[tid];
         s_gp[tid] = gp_t;
-        s_ge[tid] = (tid < tc) ? s_gr[tc - 1][tid] : 1.0f;
+        s_ge[tid] = (Full16 || tid < tc) ? s_gr[tc - 1][tid] : 1.0f;
     }
     __syncthreads();
 
     // 1b. K[0..mc-1] と Q[0..tc-1] のロード・L2 正規化・K_end 書出し
     for (int idx = wid; idx < 64; idx += 4) {
         if (idx < 48) {
-            if (idx < mc) {
+            if (Full16 || idx < mc) {
                 const int tl = idx / 3;
                 const int u = idx - tl * 3;
                 const __nv_bfloat16* row = fused + (size_t)(t0 + tl) * FUSED_STRIDE;
@@ -112,7 +112,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
                 const float kinv = rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
                 const float k0 = kv.x * kinv, k1 = kv.y * kinv, k2 = kv.z * kinv, k3 = kv.w * kinv;
                 __nv_bfloat16 kb[4] = {f2bf_u(k0), f2bf_u(k1), f2bf_u(k2), f2bf_u(k3)};
-                *reinterpret_cast<uint2*>(&sh.sKQ[idx][lane * 4]) = *reinterpret_cast<const uint2*>(kb);
+                *reinterpret_cast<uint2*>(&sKQ[idx][lane * 4]) = *reinterpret_cast<const uint2*>(kb);
                 const float ge_tl = s_ge[tl];
                 __nv_bfloat16 ke[4] = {f2bf_u(k0 * ge_tl), f2bf_u(k1 * ge_tl), f2bf_u(k2 * ge_tl), f2bf_u(k3 * ge_tl)};
                 *reinterpret_cast<uint2*>(ws_Kend + idx * 128 + lane * 4) = *reinterpret_cast<const uint2*>(ke);
@@ -121,23 +121,20 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
                     s_kinv[idx] = kinv;
                 }
             } else {
-                *reinterpret_cast<uint2*>(&sh.sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
                 *reinterpret_cast<uint2*>(ws_Kend + idx * 128 + lane * 4) = make_uint2(0u, 0u);
                 if (lane == 0) { s_beta[idx] = 0.f; s_kinv[idx] = 0.f; }
             }
         } else {
             const int ql = idx - 48;
-            if (ql < tc) {
+            if (Full16 || ql < tc) {
                 const __nv_bfloat16* row = fused + (size_t)(t0 + ql) * FUSED_STRIDE;
                 const float4 qv = ld_bf16x4(row + Q_OFF + h * 128 + lane * 4);
                 const float qinv = rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
                 __nv_bfloat16 qb[4] = {f2bf_u(qv.x * qinv), f2bf_u(qv.y * qinv), f2bf_u(qv.z * qinv), f2bf_u(qv.w * qinv)};
-                const uint2 qpack = *reinterpret_cast<const uint2*>(qb);
-                *reinterpret_cast<uint2*>(&sh.sKQ[idx][lane * 4]) = qpack;
-                *reinterpret_cast<uint2*>(&sQ_save[ql][lane * 4]) = qpack;
+                *reinterpret_cast<uint2*>(&sKQ[idx][lane * 4]) = *reinterpret_cast<const uint2*>(qb);
             } else {
-                *reinterpret_cast<uint2*>(&sh.sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
-                *reinterpret_cast<uint2*>(&sQ_save[ql][lane * 4]) = make_uint2(0u, 0u);
+                *reinterpret_cast<uint2*>(&sKQ[idx][lane * 4]) = make_uint2(0u, 0u);
             }
         }
     }
@@ -156,8 +153,8 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
         gdp_f32x8_t acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            const gdp_bf16x8_t a = gdp_ld_bf16x8(&sh.sKQ[m0 + l_row][k0 + l_hk]);
-            const gdp_bf16x8_t b = gdp_ld_bf16x8(&sh.sKQ[n0 + l_row][k0 + l_hk]);
+            const gdp_bf16x8_t a = gdp_ld_bf16x8(&sKQ[m0 + l_row][k0 + l_hk]);
+            const gdp_bf16x8_t b = gdp_ld_bf16x8(&sKQ[n0 + l_row][k0 + l_hk]);
             acc = gdp_wmma_bf16(a, b, acc);
         }
         const int col = n0 + l_row;
@@ -176,47 +173,105 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
     }
     __syncthreads();
 
-    // 3. 並列 FP32 前進代入: U_0[48,64] と O_0[16,64]
+    // 3. 並列 FP32 前進代入: U_0[48,64] と O_0[16,64] (VGPR 48 要素保持 + 4並列アキュムレータ)
+    float w_reg[48];
     if (tid < 64) {
         const int dv = tid;
-        for (int i = 0; i < mc; ++i) {
-            const int tl = i / 3;
-            const int u = i - tl * 3;
-            float v = s_beta[i] * bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + V_OFF + (h * 3 + u) * 64 + dv]);
-            for (int j = 0; j < i; ++j) v = fmaf(-sG[i][j], sh.sW[j][dv], v);
-            sh.sW[i][dv] = v;
-            ws_U0[i * 64 + dv] = f2bf_u(v);
+        #pragma unroll
+        for (int i = 0; i < 48; ++i) {
+            if (Full16 || i < mc) {
+                const int tl = i / 3;
+                const int u = i - tl * 3;
+                float a0 = s_beta[i] * bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + V_OFF + (h * 3 + u) * 64 + dv]);
+                float a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                int j = 0;
+                #pragma unroll
+                for (; j + 3 < i; j += 4) {
+                    a0 = fmaf(-sG[i][j + 0], w_reg[j + 0], a0);
+                    a1 = fmaf(-sG[i][j + 1], w_reg[j + 1], a1);
+                    a2 = fmaf(-sG[i][j + 2], w_reg[j + 2], a2);
+                    a3 = fmaf(-sG[i][j + 3], w_reg[j + 3], a3);
+                }
+                #pragma unroll
+                for (; j < i; ++j) a0 = fmaf(-sG[i][j], w_reg[j], a0);
+                const float v = (a0 + a1) + (a2 + a3);
+                w_reg[i] = v;
+                ws_U0[i * 64 + dv] = f2bf_u(v);
+            } else {
+                w_reg[i] = 0.f;
+                ws_U0[i * 64 + dv] = f2bf_u(0.f);
+            }
         }
-        for (int i = mc; i < 48; ++i) ws_U0[i * 64 + dv] = f2bf_u(0.f);
-        for (int q = 0; q < tc; ++q) {
-            float o = 0.f;
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) o = fmaf(sG[48 + q][j], sh.sW[j][dv], o);
-            ws_O0[q * 64 + dv] = f2bf_u(o);
+        #pragma unroll
+        for (int q = 0; q < 16; ++q) {
+            if (Full16 || q < tc) {
+                float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                const int jend = 3 * (q + 1);
+                int j = 0;
+                #pragma unroll
+                for (; j + 3 < jend; j += 4) {
+                    a0 = fmaf(sG[48 + q][j + 0], w_reg[j + 0], a0);
+                    a1 = fmaf(sG[48 + q][j + 1], w_reg[j + 1], a1);
+                    a2 = fmaf(sG[48 + q][j + 2], w_reg[j + 2], a2);
+                    a3 = fmaf(sG[48 + q][j + 3], w_reg[j + 3], a3);
+                }
+                #pragma unroll
+                for (; j < jend; ++j) a0 = fmaf(sG[48 + q][j], w_reg[j], a0);
+                ws_O0[q * 64 + dv] = f2bf_u((a0 + a1) + (a2 + a3));
+            }
         }
     }
-    __syncthreads();
 
-    // 4. 並列 FP32 前進代入: W[48,128] と Q_eff[16,128]
+    // 4. 並列 FP32 前進代入: W[48,128] と Q_eff[16,128] (w_reg 再利用、sKQ から Q を直接参照)
     {
         const int dk = tid;
-        for (int i = 0; i < mc; ++i) {
-            const int tl = i / 3;
-            const int u = i - tl * 3;
-            const float kn = bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + K_OFF + (h * 3 + u) * 128 + dk]) * s_kinv[i];
-            float w = s_beta[i] * s_gp[tl] * kn;
-            for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
-            sh.sW[i][dk] = w;
-            ws_W[i * 128 + dk] = f2bf_u(w);
+        #pragma unroll
+        for (int i = 0; i < 48; ++i) {
+            if (Full16 || i < mc) {
+                const int tl = i / 3;
+                const int u = i - tl * 3;
+                const float kn = bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + K_OFF + (h * 3 + u) * 128 + dk]) * s_kinv[i];
+                float a0 = s_beta[i] * s_gp[tl] * kn;
+                float a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                int j = 0;
+                #pragma unroll
+                for (; j + 3 < i; j += 4) {
+                    a0 = fmaf(-sG[i][j + 0], w_reg[j + 0], a0);
+                    a1 = fmaf(-sG[i][j + 1], w_reg[j + 1], a1);
+                    a2 = fmaf(-sG[i][j + 2], w_reg[j + 2], a2);
+                    a3 = fmaf(-sG[i][j + 3], w_reg[j + 3], a3);
+                }
+                #pragma unroll
+                for (; j < i; ++j) a0 = fmaf(-sG[i][j], w_reg[j], a0);
+                const float w = (a0 + a1) + (a2 + a3);
+                w_reg[i] = w;
+                ws_W[i * 128 + dk] = f2bf_u(w);
+            } else {
+                w_reg[i] = 0.f;
+                ws_W[i * 128 + dk] = f2bf_u(0.f);
+            }
         }
-        for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2bf_u(0.f);
-        for (int q = 0; q < tc; ++q) {
-            float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
-            ws_Qeff[q * 128 + dk] = f2bf_u(qe);
+        #pragma unroll
+        for (int q = 0; q < 16; ++q) {
+            if (Full16 || q < tc) {
+                float a0 = s_gp[q] * bf2f_u(sKQ[48 + q][dk]);
+                float a1 = 0.f, a2 = 0.f, a3 = 0.f;
+                const int jend = 3 * (q + 1);
+                int j = 0;
+                #pragma unroll
+                for (; j + 3 < jend; j += 4) {
+                    a0 = fmaf(-sG[48 + q][j + 0], w_reg[j + 0], a0);
+                    a1 = fmaf(-sG[48 + q][j + 1], w_reg[j + 1], a1);
+                    a2 = fmaf(-sG[48 + q][j + 2], w_reg[j + 2], a2);
+                    a3 = fmaf(-sG[48 + q][j + 3], w_reg[j + 3], a3);
+                }
+                #pragma unroll
+                for (; j < jend; ++j) a0 = fmaf(-sG[48 + q][j], w_reg[j], a0);
+                ws_Qeff[q * 128 + dk] = f2bf_u((a0 + a1) + (a2 + a3));
+            } else {
+                ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
+            }
         }
-        for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
     }
     if (tid == 0) *ws_gtot = s_gp[tc - 1];
 #else
@@ -224,8 +279,9 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16_gfx12(
 #endif
 }
 
-// Stage 2: RDNA4 BF16 WMMA チャンク状態スキャン (grid(H, 4), dv=16 行/ブロック, 128 threads)
-__global__ void __launch_bounds__(128, 2) k_gdp_wy_scan_c16_gfx12(
+// Stage 2: RDNA4 BF16 WMMA チャンク状態スキャン (grid(H, 4) = 96 blocks, dv=16 行/ブロック, 128 threads)
+// LDS 合計: ubuf(17408 B) + sS(4352 B) = 21760 B -> 6 blocks/WGP x 16 WGP = 全 96 blocks 1-Wave 常駐!
+__global__ void __launch_bounds__(128, 3) k_gdp_wy_scan_c16_gfx12(
     const uint8_t* __restrict__ ws_base,
     float* __restrict__ ssm_state,
     __nv_bfloat16* __restrict__ out,
@@ -241,11 +297,13 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_scan_c16_gfx12(
     const int l_hk = hi * 8;
 
     __shared__ union {
-        __align__(16) __nv_bfloat16 sMat[64][136]; // W[48,128] + Qeff[16,128] (17.4 KiB)
-        __align__(16) __nv_bfloat16 sKt[128][56];  // K_end^T[128,48] padded to 56 (14.3 KiB)
+        __align__(16) __nv_bfloat16 sMat[64][136]; // W[48,128] + Qeff[16,128] (17,408 B)
+        struct {
+            __align__(16) __nv_bfloat16 sKt[136][56]; // K_end^T[128,48] 16行毎+1行パディング (15,232 B)
+            __align__(16) __nv_bfloat16 sU[16][56];   // U[16,48] padded to 56 (1,792 B)
+        } st2;                                        // 合計 17,024 B <= 17,408 B
     } ubuf;
-    __shared__ __align__(16) __nv_bfloat16 sS[16][136]; // S[dv0..dv0+15][0..127] BF16 ミラー (4.35 KiB)
-    __shared__ __align__(16) __nv_bfloat16 sU[16][56];  // U[16,48] padded to 56 (1.79 KiB)
+    __shared__ __align__(16) __nv_bfloat16 sS[16][136]; // S[dv0..dv0+15][0..127] BF16 ミラー (4,352 B)
 
     float* head_state = ssm_state + (size_t)h * 64 * 128;
     // 永続状態 S^T[128,16]: 各 warp が dk = wid*32 + t*16 + hi*8 + i, dvc = l_row を保持
@@ -290,6 +348,8 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_scan_c16_gfx12(
             const gdp_bf16x8_t b = gdp_ld_bf16x8(&sS[l_row][k0 + l_hk]);
             d0 = gdp_wmma_bf16(a, b, d0);
         }
+        // 全 warp の sMat 読み出し完了を待機してから ubuf.st2 (sU + sKt) へ書込み
+        __syncthreads();
 
         if (wid == 3) {
             #pragma unroll
@@ -304,34 +364,41 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_scan_c16_gfx12(
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int m = m0 + hi * 8 + i;
-                sU[l_row][m] = (m < mc) ? f2bf_u(bf2f_u(ws_U0[m * 64 + dv0 + l_row]) - d0[i]) : f2bf_u(0.f);
+                ubuf.st2.sU[l_row][m] = (m < mc) ? f2bf_u(bf2f_u(ws_U0[m * 64 + dv0 + l_row]) - d0[i]) : f2bf_u(0.f);
             }
         }
-        __syncthreads();
 
-        // 3. K_end[48,128] を転置しつつ sKt[128,48] へロード (グローバルロードは完全コアレス)
-        for (int m = wid; m < 48; m += 4) {
-            const uint2 v = *reinterpret_cast<const uint2*>(ws_Kend + m * 128 + lane * 4);
-            const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&v);
-            const int dk = lane * 4;
-            ubuf.sKt[dk + 0][m] = vp[0];
-            ubuf.sKt[dk + 1][m] = vp[1];
-            ubuf.sKt[dk + 2][m] = vp[2];
-            ubuf.sKt[dk + 3][m] = vp[3];
+        // 3. K_end[48,128] を 2行ペア ds_store_b32 + 16行毎パディングで sKt[136][56] へ転置書込み
+        const int dk_pad = lane * 4 + (lane >> 2);
+        #pragma unroll 2
+        for (int mp = wid; mp < 24; mp += 4) {
+            const int m_even = mp * 2;
+            const uint2 v0 = *reinterpret_cast<const uint2*>(ws_Kend + (m_even + 0) * 128 + lane * 4);
+            const uint2 v1 = *reinterpret_cast<const uint2*>(ws_Kend + (m_even + 1) * 128 + lane * 4);
+            const uint32_t p0 = (v0.x & 0xFFFFu) | ((v1.x & 0xFFFFu) << 16);
+            const uint32_t p1 = (v0.x >> 16)     | (v1.x & 0xFFFF0000u);
+            const uint32_t p2 = (v0.y & 0xFFFFu) | ((v1.y & 0xFFFFu) << 16);
+            const uint32_t p3 = (v0.y >> 16)     | (v1.y & 0xFFFF0000u);
+            *reinterpret_cast<uint32_t*>(&ubuf.st2.sKt[dk_pad + 0][m_even]) = p0;
+            *reinterpret_cast<uint32_t*>(&ubuf.st2.sKt[dk_pad + 1][m_even]) = p1;
+            *reinterpret_cast<uint32_t*>(&ubuf.st2.sKt[dk_pad + 2][m_even]) = p2;
+            *reinterpret_cast<uint32_t*>(&ubuf.st2.sKt[dk_pad + 3][m_even]) = p3;
         }
         __syncthreads();
 
-        // 4. Rank-48 BF16 WMMA 状態更新: S^T = g_tot * S^T + K_end^T @ U^T (わずか 6 WMMA/warp!)
+        // 4. Rank-48 BF16 WMMA 状態更新: S^T = g_tot * S^T + K_end^T @ U^T (6 WMMA/warp, バンク競合ゼロ)
         #pragma unroll
         for (int t = 0; t < 2; ++t) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) st_acc[t][i] *= g_tot;
         }
+        const int dk_p0 = wid * 32 + 0  + ((wid * 32 + 0)  >> 4);
+        const int dk_p1 = wid * 32 + 16 + ((wid * 32 + 16) >> 4);
         #pragma unroll
         for (int k0 = 0; k0 < 48; k0 += 16) {
-            const gdp_bf16x8_t b  = gdp_ld_bf16x8(&sU[l_row][k0 + l_hk]);
-            const gdp_bf16x8_t a0 = gdp_ld_bf16x8(&ubuf.sKt[wid * 32 + 0  + l_row][k0 + l_hk]);
-            const gdp_bf16x8_t a1 = gdp_ld_bf16x8(&ubuf.sKt[wid * 32 + 16 + l_row][k0 + l_hk]);
+            const gdp_bf16x8_t b  = gdp_ld_bf16x8(&ubuf.st2.sU[l_row][k0 + l_hk]);
+            const gdp_bf16x8_t a0 = gdp_ld_bf16x8(&ubuf.st2.sKt[dk_p0 + l_row][k0 + l_hk]);
+            const gdp_bf16x8_t a1 = gdp_ld_bf16x8(&ubuf.st2.sKt[dk_p1 + l_row][k0 + l_hk]);
             __builtin_amdgcn_s_setprio(1);
             st_acc[0] = gdp_wmma_bf16(a0, b, st_acc[0]);
             st_acc[1] = gdp_wmma_bf16(a1, b, st_acc[1]);
@@ -359,9 +426,11 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_scan_c16_gfx12(
 #endif
 }
 
-// オンデマンド最小ワークスペース (sub_chunks=32 で 512 トークン分 ≈ 28.3 MiB のみ)
+// L2 オンチップ優先ワークスペース (既定 sub_chunks=4 -> 3.54 MiB < 4 MiB L2; NCX_WY_SUB で上書き可)
+// 初回のみ確保し、縮小フォールバック後の毎レイヤ cudaFree/cudaMalloc スラッシングを防止する。
 static uint8_t* g_hip_wy_ws[16] = {};
 static size_t g_hip_wy_ws_bytes[16] = {};
+static bool g_hip_wy_ws_init[16] = {};
 
 static bool launch_gdp_wy_gfx12(
     const __nv_bfloat16* d_fused, const float* A_log, const float* dt_bias,
@@ -370,28 +439,41 @@ static bool launch_gdp_wy_gfx12(
     int dev = 0;
     cudaGetDevice(&dev);
     dev &= 15;
-    const int n_chunks = (T + 15) / 16;
-    const int want_sub = std::min(n_chunks, 32);
-    const size_t need = (size_t)want_sub * (size_t)H * HIP_WY_CHUNK_BYTES;
-    if (need > g_hip_wy_ws_bytes[dev]) {
-        if (g_hip_wy_ws[dev]) { cudaFree(g_hip_wy_ws[dev]); g_hip_wy_ws[dev] = nullptr; g_hip_wy_ws_bytes[dev] = 0; }
-        size_t alloc_b = (size_t)32 * (size_t)H * HIP_WY_CHUNK_BYTES;
+    static const int cfg_sub = []() {
+        const char* v = std::getenv("NCX_WY_SUB");
+        if (!v) return 4;
+        const int n = std::atoi(v);
+        return (n >= 2 && n <= 64) ? n : 4;
+    }();
+    if (!g_hip_wy_ws_init[dev]) {
+        g_hip_wy_ws_init[dev] = true;
+        size_t alloc_b = (size_t)cfg_sub * (size_t)H * HIP_WY_CHUNK_BYTES;
         if (cudaMalloc(&g_hip_wy_ws[dev], alloc_b) != cudaSuccess) {
             (void)cudaGetLastError();
-            alloc_b = (size_t)8 * (size_t)H * HIP_WY_CHUNK_BYTES;
-            if (cudaMalloc(&g_hip_wy_ws[dev], alloc_b) != cudaSuccess) {
-                (void)cudaGetLastError();
+            if (cfg_sub > 4) {
+                alloc_b = (size_t)4 * (size_t)H * HIP_WY_CHUNK_BYTES;
+                if (cudaMalloc(&g_hip_wy_ws[dev], alloc_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
         g_hip_wy_ws_bytes[dev] = alloc_b;
     }
+    if (!g_hip_wy_ws[dev]) return false;
     const int max_sub_ch = (int)(g_hip_wy_ws_bytes[dev] / ((size_t)H * HIP_WY_CHUNK_BYTES));
-    if (max_sub_ch < 4) return false;
+    if (max_sub_ch < 2) return false;
+    const int n_chunks = (T + 15) / 16;
     for (int ch0 = 0; ch0 < n_chunks; ch0 += max_sub_ch) {
         const int sc = std::min(max_sub_ch, n_chunks - ch0);
         const int t_base = ch0 * 16;
-        k_gdp_wy_prep_c16_gfx12<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, g_hip_wy_ws[dev], t_base, T, H, decay_lower_bound);
+        if (t_base + sc * 16 <= T) {
+            k_gdp_wy_prep_c16_gfx12<true><<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, g_hip_wy_ws[dev], t_base, T, H, decay_lower_bound);
+        } else {
+            k_gdp_wy_prep_c16_gfx12<false><<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, g_hip_wy_ws[dev], t_base, T, H, decay_lower_bound);
+        }
         k_gdp_wy_scan_c16_gfx12<<<dim3(H, 4), 128, 0, st>>>(g_hip_wy_ws[dev], ssm, d_o, t_base, T, sc, H);
     }
     return true;

@@ -1,5 +1,5 @@
 diff --git a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
-index 2390b44..b8c4ac9 100644
+index 2390b44..8a5bbb8 100644
 --- a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
 +++ b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
 @@ -669,6 +669,10 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
@@ -13,7 +13,7 @@ index 2390b44..b8c4ac9 100644
  static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                                  const __nv_bfloat16* idx_k_cache, float* scores,
                                                  int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
-@@ -681,8 +685,15 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
+@@ -681,8 +685,21 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
          return true;
      }
  #else
@@ -21,17 +21,23 @@ index 2390b44..b8c4ac9 100644
 -    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)sm_ver; (void)st;
 +    (void)sm_ver;
 +    static const int dsa_wmma = std::getenv("NCX_DSA_WMMA") ? std::atoi(std::getenv("NCX_DSA_WMMA")) : 1;
-+    if (dsa_wmma != 0 && hip_grouped_arch_gen() == 12 && T >= 32 && idx_dim == 128 && idx_heads <= 8) {
++    if (dsa_wmma != 0 && hip_grouped_arch_gen() == 12 && idx_dim == 128 && idx_heads <= 8) {
 +        const int max_kv = pos_start + T;
 +        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-+        dim3 grid((max_kv + 63) / 64, (T + 63) / 64);
-+        k_dsa_indexer_scores_gfx12<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
-+        return true;
++        if (T >= 32) {
++            dim3 grid((T + 63) / 64, (max_kv + 63) / 64);
++            k_dsa_indexer_scores_gfx12<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
++            return true;
++        } else if (T >= 1 && idx_heads == 8) {
++            dim3 grid((max_kv + 127) / 128, (T + 1) / 2);
++            k_dsa_indexer_scores_smallt_gfx12<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, w_scale);
++            return true;
++        }
 +    }
  #endif
      return false;
  }
-@@ -707,6 +718,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
+@@ -707,6 +724,16 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
      }
  #else
      (void)sm_ver;
@@ -71,3 +77,41 @@ index 3873d68..d207544 100644
          k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
      } else
  #endif
+diff --git a/engine/src/nemochonk/ncx/ncx_hip_iq.cuh b/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
+index 64d92db..cc02ef1 100644
+--- a/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
++++ b/engine/src/nemochonk/ncx/ncx_hip_iq.cuh
+@@ -1360,6 +1360,8 @@ inline void launch_w2_r2_one(const ExpDesc* tab, const int* order, const int* wl
+     k_expert_iq_w2_r2_hip<CODE><<<dim3(768 / 16, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, as, y);
+ }
+ 
++#include "ncx_hip_iq2s_wmma.cuh"
++
+ struct IqGrpBuf {
+     int* order = nullptr;
+     int* wl = nullptr;
+@@ -1403,12 +1405,18 @@ inline bool try_launch_expert_pairs_iq_hip(
+                 int* b_e = gs.wl;
+                 int* b_s = gs.wl + 3 * stride;
+                 int* b_c = gs.wl + 6 * stride;
+-                k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
+-                if (g_probe) g_probe("x_w1");
+-                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+-                NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
+-                if (g_probe) g_probe("x_w2");
++                static const int iq2s_fast = std::getenv("NCX_IQ2S_FAST") ? std::atoi(std::getenv("NCX_IQ2S_FAST")) : 1;
++                if (iq2s_fast != 0 && gen == 12 && is_iq_fast_gfx12_code(c1) && is_iq_fast_gfx12_code(c2)) {
++                    launch_iq_fast_w1_w2_gfx12(c1, c2, tab, d_ids, d_pairs, np, K10, clamp_scale, sc,
++                                               gs.order, b_e, b_s, b_c, stride, gs.ng, cur_T, st);
++                } else {
++                    k_group_pairs_iq_bkt2_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
++                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c1, launch_w1_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.z, K10, sc.h, st);
++                    if (g_probe) g_probe("x_w1");
++                    k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
++                    NCX_HIPIQ_SWITCH_NOWMMA_Q4K(c2, launch_w2_wmma_bkt, tab, gs.order, b_e, b_s, b_c, stride, gs.ng, np, sc.aq, sc.as, sc.y, st);
++                    if (g_probe) g_probe("x_w2");
++                }
+                 return true;
+             }
+         } else if (gen == 10) {
